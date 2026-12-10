@@ -13,7 +13,9 @@ A plugin for [Stremio Enhanced](https://github.com/REVENGE977/stremio-enhanced) 
   - **Skip button**: shows a "Skip Intro" button and waits for you
 - Each segment type can be turned on or off in the settings
 - Keeps post-credits scenes watchable when the database knows about them
+- Starts the next episode when an episode ends (works around the broken autoplay in Stremio Enhanced 1.3)
 - No account and no API key needed
+- Works with the new **embedded mpv player** in Stremio Enhanced 1.3+, and with the older HTML5 player
 
 ## Install
 
@@ -37,6 +39,7 @@ A plugin for [Stremio Enhanced](https://github.com/REVENGE977/stremio-enhanced) 
 | Skip intros / openings | On / Off | On |
 | Skip recaps | On / Off | On |
 | Skip outros / endings / credits | On / Off | On |
+| Start the next episode at the end | On / Off | On |
 
 ## How it works
 
@@ -48,6 +51,17 @@ The plugin reads the id of the episode you are playing and asks community timest
 | Anime (Kitsu / MAL / AniList / AniDB id) | [AniSkip](https://github.com/aniskip) |
 
 For anime, the id is first converted to a MyAnimeList id using the Kitsu API, with [ani.zip](https://api.ani.zip) as a fallback.
+
+## Compatibility
+
+| Stremio Enhanced | Plugin version |
+| --- | --- |
+| 1.3.0 and newer (embedded mpv player) | 1.2.0 or newer |
+| 1.2.x and older (HTML5 player) | any version |
+
+If skipping stopped working after you updated Stremio Enhanced, download the latest `SkipIntro.plugin.js` again and replace the old file.
+
+**Next episode with Stremio Enhanced 1.3:** the new mpv player does not tell Stremio when an episode has ended, so the next episode does not start by itself (even without this plugin). With *Start the next episode at the end* on, SkipIntro presses the **Watch now** button of Stremio's next-episode popup when the episode ends. This needs Stremio's own *Auto play next episode* (binge watching) setting to be on, because that is what shows the popup. If you close the popup, nothing is started. After a credits skip the video stops a few seconds before the end, so you still have time to press Undo.
 
 ## Limitations
 

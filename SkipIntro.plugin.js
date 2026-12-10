@@ -2,7 +2,7 @@
  * @name SkipIntro
  * @description Skips intros, recaps and outros/credits for series and anime. Timestamps come from IntroDB, TheIntroDB and AniSkip.
  * @updateUrl none
- * @version 1.0.0
+ * @version 1.2.0
  * @author Custom
  */
 
@@ -15,6 +15,8 @@
     const MIN_SEGMENT_SEC = 3;          // ignore segments shorter than this
     const MAX_LENGTH_MISMATCH_SEC = 60; // AniSkip: ignore timings made for a very different cut
     const TOAST_MS = 6000;
+    const MPV_END_MARGIN_SEC = 4;       // mpv: land this far before the end after a credits skip (time to Undo)
+    const NEXT_EPISODE_AT_END_SEC = 1;  // how close to the end counts as "ended"
 
     const LABELS = { intro: "Intro", recap: "Recap", outro: "Credits" };
 
@@ -29,7 +31,8 @@
         mode: "auto",        // "auto" = skip by itself, "button" = show a Skip button, "off"
         skip_intro: true,
         skip_recap: true,
-        skip_outro: true
+        skip_outro: true,
+        next_episode: true   // press Stremio's "Watch now" when the video reaches its end
     };
 
     function toBool(v) { return v === true || v === "true" || v === 1 || v === "1"; }
@@ -65,13 +68,29 @@
                 },
                 { key: "skip_intro", type: "toggle", label: "Skip intros / openings", defaultValue: true },
                 { key: "skip_recap", type: "toggle", label: "Skip recaps", defaultValue: true },
-                { key: "skip_outro", type: "toggle", label: "Skip outros / endings / credits", defaultValue: true }
+                { key: "skip_outro", type: "toggle", label: "Skip outros / endings / credits", defaultValue: true },
+                {
+                    key: "next_episode",
+                    type: "toggle",
+                    label: "Start the next episode at the end",
+                    description: "When an episode ends and Stremio shows its next-episode popup, press Watch now automatically. Fixes autoplay with the mpv player in Stremio Enhanced 1.3.",
+                    defaultValue: true
+                }
             ]);
             for (const key of Object.keys(settings)) {
                 try { applySetting(key, await api.getSetting(key)); } catch (e) { /* keep default */ }
+                // older Stremio Enhanced builds
                 if (typeof api.onSettingChange === "function") {
                     api.onSettingChange(key, function (value) { applySetting(key, value); });
                 }
+            }
+            // Stremio Enhanced 1.3+: called with all values when the user saves the settings
+            if (typeof api.onSettingsSaved === "function") {
+                api.onSettingsSaved(function (values) {
+                    if (!values || typeof values !== "object") return;
+                    for (const key of Object.keys(values)) applySetting(key, values[key]);
+                    log("Settings updated. Mode:", settings.mode);
+                });
             }
         } catch (e) {
             log("Could not register settings, using defaults.", e);
@@ -84,10 +103,15 @@
     function parsePlayerHash(hash) {
         if (!hash || hash.indexOf("#/player") !== 0) return null;
         const parts = hash.split("?")[0].split("/");
-        if (parts.length < 8) return null;
-        let videoId;
-        try { videoId = decodeURIComponent(parts[7]); } catch (e) { return null; }
-        return parseVideoId(videoId);
+        // The video id is normally the last part; search from the end so small
+        // changes to the player URL in newer Stremio versions don't break this.
+        for (let i = parts.length - 1; i >= 2; i--) {
+            let part;
+            try { part = decodeURIComponent(parts[i]); } catch (e) { continue; }
+            const info = parseVideoId(part);
+            if (info) return info;
+        }
+        return null;
     }
 
     function parseVideoId(videoId) {
@@ -336,6 +360,122 @@
     }
 
     // ------------------------------------------------------------------
+    // Player access
+    //  - Stremio Enhanced 1.3+ plays through embedded mpv; we read the time
+    //    from its plugin player API and seek with an mpv command.
+    //  - Older builds (or mpv turned off) use a normal HTML5 <video>.
+    // A "player" here is { time, duration, seek(sec) }.
+    // ------------------------------------------------------------------
+    const mpvState = {
+        ready: false,       // plugin API present
+        path: "",           // file mpv is playing
+        time: 0,
+        duration: 0,
+        fresh: false,       // duration received for the current file
+        ended: true
+    };
+
+    function setupMpv() {
+        const api = (typeof StremioEnhancedAPI !== "undefined") ? StremioEnhancedAPI : null;
+        if (!api || !api.mpv || typeof api.mpv.command !== "function" ||
+            !api.player || typeof api.player.getState !== "function") {
+            return;
+        }
+        mpvState.ready = true;
+
+        function onNewFile(path) {
+            mpvState.path = path;
+            mpvState.time = 0;
+            mpvState.duration = 0;
+            mpvState.fresh = false;
+            mpvState.ended = false;
+        }
+
+        try {
+            if (typeof api.mpv.observe === "function") {
+                api.mpv.observe("path", function (data) {
+                    if (data) onNewFile(String(data));
+                    else mpvState.ended = true;
+                });
+                api.mpv.observe("duration", function (data) {
+                    const d = Number(data);
+                    if (isFinite(d) && d > 0) { mpvState.duration = d; mpvState.fresh = true; }
+                });
+                api.mpv.observe("time-pos", function (data) {
+                    const t = Number(data);
+                    if (isFinite(t)) mpvState.time = t;
+                });
+            }
+            if (typeof api.player.on === "function") {
+                api.player.on("timeupdate", function (p) {
+                    if (p && isFinite(Number(p.time))) mpvState.time = Number(p.time);
+                });
+                api.player.on("ended", function () { mpvState.ended = true; });
+            }
+        } catch (e) {
+            log("Could not attach to the mpv player API", e);
+        }
+        log("Using the Stremio Enhanced mpv player API.");
+    }
+
+    function getMpvPlayer() {
+        if (!mpvState.ready) return null;
+        let st;
+        try { st = StremioEnhancedAPI.player.getState(); } catch (e) { return null; }
+        if (!st || !st.path) return null;
+
+        // New file seen through getState before our observer fired
+        if (st.path !== mpvState.path) {
+            mpvState.path = st.path;
+            mpvState.time = Number(st.time) || 0;
+            mpvState.duration = 0;
+            mpvState.fresh = false;
+            mpvState.ended = !!st.ended;
+        }
+        if (st.ended && mpvState.ended) return null;
+
+        let duration = mpvState.fresh ? mpvState.duration : 0;
+        // Fallback if no duration event reached us: trust getState once playback has clearly started
+        if (!duration && Number(st.duration) > 0 && Number(st.time) > 2) duration = Number(st.duration);
+        if (!(duration > 0)) return null;
+
+        const time = Math.max(Number(st.time) || 0, 0);
+        return {
+            time: mpvState.time || time,
+            duration: duration,
+            // After a credits skip, land a few seconds before the end and let it play out:
+            // gives time to press Undo, and Stremio ignores an mpv "end of file" when the
+            // last time it saw is more than 60s before the end. checkNextEpisode() then
+            // starts the next episode.
+            endMargin: MPV_END_MARGIN_SEC,
+            seek: function (sec) {
+                mpvState.time = sec;
+                StremioEnhancedAPI.mpv.command("seek", String(sec), "absolute");
+            }
+        };
+    }
+
+    function getVideoPlayer() {
+        const videos = document.querySelectorAll("video");
+        for (let i = 0; i < videos.length; i++) {
+            const v = videos[i];
+            if (isFinite(v.duration) && v.duration > 0) {
+                return {
+                    time: v.currentTime,
+                    duration: v.duration,
+                    endMargin: 0.3,
+                    seek: function (sec) { v.currentTime = sec; }
+                };
+            }
+        }
+        return null;
+    }
+
+    function getPlayer() {
+        return getMpvPlayer() || getVideoPlayer();
+    }
+
+    // ------------------------------------------------------------------
     // Main loop
     // ------------------------------------------------------------------
     const state = {
@@ -344,7 +484,10 @@
         candidates: null,   // null while loading
         segments: [],
         duration: 0,
-        flags: {}           // per segment type: { skipped, dismissed }
+        flags: {},          // per segment type: { skipped, dismissed, target }
+        lastTime: 0,        // last known playback position
+        lastDuration: 0,
+        nextDone: false     // already pressed "Watch now" for this episode
     };
 
     function isEnabled(type) {
@@ -361,6 +504,9 @@
         state.segments = [];
         state.duration = 0;
         state.flags = {};
+        state.lastTime = 0;
+        state.lastDuration = 0;
+        state.nextDone = false;
         hideButton();
         hideToast();
         if (!info) return;
@@ -378,21 +524,41 @@
         });
     }
 
-    function skip(video, seg, automatic) {
-        const from = video.currentTime;
-        const atEnd = seg.end >= video.duration - 1;
-        const target = atEnd ? Math.max(video.duration - 0.3, 0) : seg.end;
+    function skip(player, seg, automatic) {
+        const from = player.time;
+        const atEnd = seg.end >= player.duration - 1;
+        const target = atEnd ? Math.max(player.duration - player.endMargin, 0) : seg.end;
         const flags = state.flags[seg.type] || (state.flags[seg.type] = {});
         flags.skipped = true;
+        flags.target = target;
         hideButton();
-        try { video.currentTime = target; } catch (e) { log("Seek failed", e); return; }
+        try { player.seek(target); } catch (e) { log("Seek failed", e); return; }
         log("Skipped " + seg.type + ": " + from.toFixed(1) + "s -> " + target.toFixed(1) + "s");
         if (automatic) {
             showToast("Skipped " + LABELS[seg.type].toLowerCase(), function () {
                 flags.dismissed = true;
-                try { video.currentTime = from; } catch (e) { /* ignore */ }
+                try { player.seek(from); } catch (e) { /* ignore */ }
             });
         }
+    }
+
+    // Stremio Enhanced 1.3's mpv player does not tell Stremio when a video has ended,
+    // so the next episode never starts (with or without skipping). Stremio still shows
+    // its next-episode popup near the end; press its "Watch now" button once the video
+    // is at its end.
+    function checkNextEpisode() {
+        if (!settings.next_episode || state.nextDone) return;
+        if (!(state.lastDuration > 0)) return;
+        const remaining = state.lastDuration - state.lastTime;
+        // mpv's own "file ended" also counts, in case the stream stops a little early
+        const mpvEnded = mpvState.ready && mpvState.ended && remaining <= 30;
+        if (remaining > NEXT_EPISODE_AT_END_SEC && !mpvEnded) return;
+        const btn = document.querySelector('[class*="next-video-popup-container"] [class*="play-button"]');
+        if (!btn) return;
+        state.nextDone = true;
+        hideToast();
+        log("Video ended, starting the next episode.");
+        try { btn.click(); } catch (e) { log("Could not press Watch now", e); }
     }
 
     function tick() {
@@ -400,31 +566,40 @@
         const key = info ? info.key : null;
         if (key !== state.key) onNavigate(info);
 
-        if (!state.key || settings.mode === "off" || !state.candidates) { hideButton(); return; }
+        if (!state.key || settings.mode === "off") { hideButton(); return; }
 
-        const video = document.querySelector("video");
-        if (!video || !isFinite(video.duration) || video.duration <= 0) { hideButton(); return; }
+        const player = getPlayer();
+        if (player) { state.lastTime = player.time; state.lastDuration = player.duration; }
+        checkNextEpisode();
 
-        if (Math.abs(video.duration - state.duration) > 1) {
-            state.duration = video.duration;
-            state.segments = resolveSegments(state.candidates, video.duration);
+        if (!state.candidates || !player) { hideButton(); return; }
+
+        if (Math.abs(player.duration - state.duration) > 1) {
+            state.duration = player.duration;
+            state.segments = resolveSegments(state.candidates, player.duration);
+            log("Video length " + player.duration.toFixed(0) + "s, segments:", state.segments);
         }
 
-        const t = video.currentTime;
+        const t = player.time;
         let active = null;
         for (const seg of state.segments) {
-            if (isEnabled(seg.type) && t >= seg.start && t < seg.end - 1) { active = seg; break; }
+            if (!isEnabled(seg.type) || t < seg.start || t >= seg.end - 1) continue;
+            const f = state.flags[seg.type];
+            // already skipped to the last seconds of the video: let it play out
+            if (f && f.skipped && f.target !== undefined && t >= f.target - 1) continue;
+            active = seg; break;
         }
         if (!active) { hideButton(); return; }
 
         const flags = state.flags[active.type] || {};
         if (settings.mode === "auto" && !flags.skipped && !flags.dismissed) {
-            skip(video, active, true);
+            skip(player, active, true);
             return;
         }
-        showButton(active, function () { skip(video, active, false); });
+        showButton(active, function () { skip(player, active, false); });
     }
 
+    setupMpv();
     await initSettings();
     setInterval(function () {
         try { tick(); } catch (e) { log("Error", e); }
